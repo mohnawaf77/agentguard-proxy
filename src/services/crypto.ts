@@ -2,39 +2,52 @@ import * as crypto from 'crypto';
 
 /**
  * Decrypts an AES-256-GCM encrypted payload (v1 — vault key only).
- * Expected format: base64(iv + authTag + ciphertext)
- * iv: 12 bytes
- * authTag: 16 bytes
- * ciphertext: remaining bytes
+ *
+ * Expected blob format: base64(iv[12] + authTag[16] + ciphertext[n])
+ *
+ * The vault key is the sole decryption key.  Because it is long-lived and
+ * cached in-process, we do NOT zero it here — the caller owns its lifecycle.
  */
 export function decryptBlob(encryptedBlob: string, key: Buffer): string {
-  const buf = Buffer.from(encryptedBlob, 'base64');
-  
-  const iv = buf.subarray(0, 12);
-  const authTag = buf.subarray(12, 28);
-  const ciphertext = buf.subarray(28);
+  if (key.length !== 32) {
+    throw new Error(`Vault key must be 32 bytes for AES-256, got ${key.length}`);
+  }
+
+  const raw = Buffer.from(encryptedBlob, 'base64');
+
+  if (raw.length < 28) {
+    throw new Error('Encrypted blob is too short (must contain iv + authTag + ciphertext)');
+  }
+
+  const iv         = raw.subarray(0, 12);
+  const authTag    = raw.subarray(12, 28);
+  const ciphertext = raw.subarray(28);
 
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
   decipher.setAuthTag(authTag);
 
-  let decrypted = decipher.update(ciphertext, undefined, 'utf8');
-  decrypted += decipher.final('utf8');
-  
-  return decrypted;
+  let plaintext = decipher.update(ciphertext, undefined, 'utf8');
+  plaintext += decipher.final('utf8');
+
+  return plaintext;
 }
 
 /**
  * Decrypts an AES-256-GCM encrypted payload (v2 — dual-key).
- * Combined key = masterKeyBytes XOR vaultKeyBytes (both must be 32 bytes)
- * Expected format: base64(iv[12] + authTag[16] + ciphertext)
+ *
+ * Combined key = masterKeyBytes XOR vaultKeyBytes (both 32 bytes).
+ * The combined key is derived in a temporary buffer and wiped from memory
+ * immediately after decryption, regardless of success or failure.
+ *
+ * Expected blob format: base64(iv[12] + authTag[16] + ciphertext[n])
  */
 export function decryptBlobDualKey(
   encryptedBlob: string,
   vaultKey: Buffer,
-  masterKeyHex: string
+  masterKeyHex: string,
 ): string {
-  // 1. Decode master key from hex string to 32-byte Buffer
   const masterKeyBytes = Buffer.from(masterKeyHex, 'hex');
+
   if (masterKeyBytes.length !== 32) {
     throw new Error(`Master key must be 32 bytes, got ${masterKeyBytes.length}`);
   }
@@ -42,23 +55,33 @@ export function decryptBlobDualKey(
     throw new Error(`Vault key must be 32 bytes, got ${vaultKey.length}`);
   }
 
-  // 2. XOR master key and vault key — must match frontend exactly
+  // Derive the combined key — lives only as long as this call.
   const combinedKey = Buffer.alloc(32);
   for (let i = 0; i < 32; i++) {
     combinedKey[i] = masterKeyBytes[i] ^ vaultKey[i];
   }
 
-  // 3. Decrypt using combined key
-  const buf = Buffer.from(encryptedBlob, 'base64');
-  const iv = buf.subarray(0, 12);
-  const authTag = buf.subarray(12, 28);
-  const ciphertext = buf.subarray(28);
+  try {
+    const raw = Buffer.from(encryptedBlob, 'base64');
 
-  const decipher = crypto.createDecipheriv('aes-256-gcm', combinedKey, iv);
-  decipher.setAuthTag(authTag);
+    if (raw.length < 28) {
+      throw new Error('Encrypted blob is too short (must contain iv + authTag + ciphertext)');
+    }
 
-  let decrypted = decipher.update(ciphertext, undefined, 'utf8');
-  decrypted += decipher.final('utf8');
+    const iv         = raw.subarray(0, 12);
+    const authTag    = raw.subarray(12, 28);
+    const ciphertext = raw.subarray(28);
 
-  return decrypted;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', combinedKey, iv);
+    decipher.setAuthTag(authTag);
+
+    let plaintext = decipher.update(ciphertext, undefined, 'utf8');
+    plaintext += decipher.final('utf8');
+
+    return plaintext;
+  } finally {
+    // Wipe key material from memory as soon as decryption completes (or fails).
+    combinedKey.fill(0);
+    masterKeyBytes.fill(0);
+  }
 }
