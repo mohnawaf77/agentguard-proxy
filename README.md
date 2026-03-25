@@ -1,79 +1,141 @@
-# agentguard-proxy
+# AgentGuard Proxy
 
-The open-source proxy core of [AgentGuard](https://agent-guard.dev) — a credential vault for AI agents.
+![TypeScript](https://img.shields.io/badge/TypeScript-007ACC?style=flat&logo=typescript&logoColor=white)
+![Node](https://img.shields.io/badge/node-18+-brightgreen?style=flat)
+![Encryption](https://img.shields.io/badge/encryption-AES--256--GCM-blue?style=flat)
+![License](https://img.shields.io/badge/license-MIT-green?style=flat)
+![Status](https://img.shields.io/badge/status-beta-orange?style=flat)
+
+> The open-source proxy core of [AgentGuard](https://agent-guard.dev) — a credential vault for AI agents.
 
 Instead of giving your AI agents real API keys, you give them a token. This proxy validates the token, decrypts the real credential using dual-key encryption, injects it into the request, forwards to the target API, and logs the call. **The agent never sees the real key.**
 
 ---
 
-## How it works
+## The problem this solves
 
 ```
-Your Agent
-    │
-    │  X-AgentGuard-Token: <agent_token>
-    │  X-AgentGuard-Credential: <credential_id>
-    │  X-AgentGuard-Master-Key: <master_key>
-    ▼
-AgentGuard Proxy (this repo)
-    │
-    │  1. Hash token with SHA-256, look up agent in Firestore
-    │  2. Verify agent is active
-    │  3. Fetch encrypted credential blob
-    │  4. Decrypt using dual-key: masterKey XOR vaultKey
-    │  5. Inject real API key into request headers
-    │  6. Forward request to target API
-    │  7. Log call asynchronously
-    ▼
-Target API (OpenAI, Stripe, SendGrid, etc.)
-    │
-    ▼
-Your Agent gets the response
+❌ Before AgentGuard
+─────────────────────────────────────────────────────────────
+Your Agent  ──────────────────────────────────►  OpenAI API
+            Authorization: Bearer sk-prod-...
+                         ↑
+              Real key exposed in agent context.
+              One prompt injection and it's gone.
+
+
+✅ After AgentGuard
+─────────────────────────────────────────────────────────────
+Your Agent  ──────►  AgentGuard Proxy  ──────►  OpenAI API
+            token +                  real key
+            credential_id +          injected
+            master_key               here
+                         ↑
+              Agent never sees the real key. Ever.
+```
+
+---
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                        Your AI Agent                        │
+└──────────────────────────┬──────────────────────────────────┘
+                           │
+                           │  POST proxy.agent-guard.dev/{path}
+                           │  X-AgentGuard-Token:       <token>
+                           │  X-AgentGuard-Credential:  <cred_id>
+                           │  X-AgentGuard-Master-Key:  <master_key>
+                           │
+                           ▼
+┌─────────────────────────────────────────────────────────────┐
+│                    AgentGuard Proxy                         │
+│                                                             │
+│  1. SHA-256 hash token → lookup agent in Firestore         │
+│  2. Verify agent is active (not revoked)                    │
+│  3. Fetch encrypted credential blob                         │
+│  4. Decrypt: combinedKey = masterKey XOR vaultKey           │
+│  5. Strip X-AgentGuard-* headers                            │
+│  6. Inject: Authorization: Bearer <real_key>                │
+│  7. Forward request to target API                           │
+│  8. Log call async (agentId, method, status, duration)      │
+└──────────────────────────┬──────────────────────────────────┘
+                           │
+                           │  Real API key injected
+                           │  Original request forwarded
+                           │
+                           ▼
+┌─────────────────────────────────────────────────────────────┐
+│              Target API (OpenAI, Stripe, etc.)              │
+└─────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
 ## Dual-key encryption
 
-This is the core trust model. Your credentials are encrypted with a key derived from **two independent keys**:
+The core trust model. Credentials are encrypted with a key derived from **two independent keys**:
 
-- **Key A (Master Key):** Held by you. Lives in your browser and agent only. Never sent to AgentGuard servers at rest.
-- **Key B (Vault Key):** Held by AgentGuard. Stored in GCP Secret Manager.
+```
+┌─────────────────────┐     ┌─────────────────────┐
+│   Key A (Master)    │     │   Key B (Vault)      │
+│                     │     │                      │
+│  Held by YOU        │     │  Held by AgentGuard  │
+│  Lives in browser   │     │  GCP Secret Manager  │
+│  + agent only       │     │                      │
+└──────────┬──────────┘     └──────────┬───────────┘
+           │                           │
+           └─────────────┬─────────────┘
+                         │
+                    Key A XOR Key B
+                         │
+                         ▼
+              ┌─────────────────────┐
+              │   Combined Key      │
+              │   AES-256-GCM       │
+              │   Encrypt/Decrypt   │
+              └─────────────────────┘
+```
 
-**Combined key = Key A XOR Key B**
-
-Neither party can decrypt credentials alone — ever. Not us, not an attacker who breaches our servers. Decryption only happens at request time when both keys are present simultaneously, and the result exists in memory only for the duration of the request.
+**Neither party can decrypt credentials alone — ever.** Not AgentGuard, not an attacker who breaches our servers. Decryption only happens at request time when both keys are present simultaneously. The plaintext exists in memory only for the duration of the request.
 
 ```typescript
-// Encryption (browser)
-const combinedKey = masterKeyBytes.map((b, i) => b ^ vaultKeyBytes[i]);
-// encrypt with AES-256-GCM using combinedKey
+// Encryption (browser, Web Crypto API)
+const combinedKeyBytes = new Uint8Array(32);
+for (let i = 0; i < 32; i++) {
+  combinedKeyBytes[i] = masterKeyBytes[i] ^ vaultKeyBytes[i];
+}
+// → encrypt with AES-256-GCM
 
-// Decryption (this proxy)
+// Decryption (this proxy, Node.js crypto)
 const combinedKey = Buffer.alloc(32);
 for (let i = 0; i < 32; i++) {
   combinedKey[i] = masterKeyBytes[i] ^ vaultKeyBytes[i];
 }
-// decrypt with AES-256-GCM using combinedKey
+// → decrypt with AES-256-GCM
 ```
 
 ---
 
 ## Usage
 
-Your agent sends requests to `proxy.agent-guard.dev` instead of the real API:
+Replace your direct API calls with proxy calls:
 
 **Python**
 ```python
-import requests
+# Before — dangerous
+requests.post("https://api.openai.com/v1/chat/completions",
+    headers={"Authorization": "Bearer sk-prod-..."},
+    json=payload
+)
 
-response = requests.post(
-    "https://proxy.agent-guard.dev/v1/chat/completions",
+# After — safe
+requests.post("https://proxy.agent-guard.dev/v1/chat/completions",
     headers={
-        "X-AgentGuard-Token": "your_agent_token",
+        "X-AgentGuard-Token":      "your_agent_token",
         "X-AgentGuard-Credential": "your_credential_id",
         "X-AgentGuard-Master-Key": "your_master_key",
-        "Content-Type": "application/json"
     },
     json=payload
 )
@@ -81,13 +143,18 @@ response = requests.post(
 
 **Node.js**
 ```javascript
+// Before — dangerous
+await fetch("https://api.openai.com/v1/chat/completions", {
+    headers: { "Authorization": "Bearer sk-prod-..." },
+    body: JSON.stringify(payload)
+});
+
+// After — safe
 await fetch("https://proxy.agent-guard.dev/v1/chat/completions", {
-    method: "POST",
     headers: {
-        "X-AgentGuard-Token": "your_agent_token",
+        "X-AgentGuard-Token":      "your_agent_token",
         "X-AgentGuard-Credential": "your_credential_id",
         "X-AgentGuard-Master-Key": "your_master_key",
-        "Content-Type": "application/json"
     },
     body: JSON.stringify(payload)
 });
@@ -95,60 +162,43 @@ await fetch("https://proxy.agent-guard.dev/v1/chat/completions", {
 
 ---
 
-## Proxy request flow
+## Error reference
 
-1. Validate `X-AgentGuard-Token` by SHA-256 hashing and Firestore lookup
-2. Verify agent is active (not revoked)
-3. Fetch credential document, verify it belongs to that agent
-4. Decrypt `encryptedBlob` using `masterKey XOR vaultKey` (AES-256-GCM)
-5. Strip all `X-AgentGuard-*` headers from outbound request
-6. Inject real API key as the configured header (e.g. `Authorization: Bearer sk-...`)
-7. Forward full request to `targetBaseUrl + path`
-8. Return upstream response to agent
-9. Log call to Firestore asynchronously (agentId, method, URL, status, duration)
-
----
-
-## Error responses
-
-| Code | Meaning |
-|------|---------|
-| `401 unauthorized` | Missing headers or invalid/revoked token |
-| `401 master_key_required` | Credential is v2 (dual-key) but `X-AgentGuard-Master-Key` header is missing |
-| `403 forbidden` | Credential does not belong to this agent |
-| `404 not_found` | Credential ID not found |
-| `429 rate_limited` | Too many requests from this agent |
-| `500 decryption_failed` | Wrong master key or corrupted blob |
-| `502 bad_gateway` | Upstream API unreachable |
+| Status | Code | Meaning |
+|--------|------|---------|
+| `401` | `unauthorized` | Missing headers or invalid/revoked token |
+| `401` | `master_key_required` | v2 credential requires `X-AgentGuard-Master-Key` header |
+| `403` | `forbidden` | Credential does not belong to this agent |
+| `404` | `not_found` | Credential ID not found |
+| `429` | `rate_limited` | Too many requests from this agent |
+| `500` | `decryption_failed` | Wrong master key or corrupted blob |
+| `502` | `bad_gateway` | Upstream API unreachable |
 
 ---
 
-## Encryption format
-
-Encrypted blobs are stored as:
+## Encrypted blob format
 
 ```
 base64( iv[12 bytes] + authTag[16 bytes] + ciphertext[n bytes] )
 ```
 
-All credentials created through the AgentGuard dashboard use `encryptionVersion: v2` (dual-key). Legacy `v1` credentials (vault key only) are still supported for backwards compatibility.
+Credentials created via the AgentGuard dashboard are tagged `encryptionVersion: v2` (dual-key). Legacy `v1` credentials (vault key only) remain supported for backwards compatibility.
 
 ---
 
 ## Stack
 
-- Node.js + TypeScript
-- Express
-- Firebase Admin SDK (Firestore)
-- GCP Secret Manager
-- AES-256-GCM encryption
-- SHA-256 token hashing
+- **Runtime:** Node.js 18+ / TypeScript
+- **Framework:** Express
+- **Database:** Firestore (Firebase Admin SDK)
+- **Secrets:** GCP Secret Manager
+- **Encryption:** AES-256-GCM, SHA-256
 
 ---
 
 ## Hosted version
 
-The fully managed version with dashboard, audit logs, credential UI, and agent management is available at [agent-guard.dev](https://agent-guard.dev). Free to start, no credit card required.
+The fully managed version with dashboard, audit logs, credential UI, and agent management is at [agent-guard.dev](https://agent-guard.dev). Free to start, no credit card required.
 
 ---
 
